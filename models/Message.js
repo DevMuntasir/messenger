@@ -3,6 +3,7 @@ const mongoose = require('mongoose');
 const messageSchema = new mongoose.Schema({
   conversationId: { type: mongoose.Schema.Types.ObjectId, ref: 'Conversation', required: true, index: true },
   senderId: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true },
+  clientMessageId: { type: String, default: null },
   kind: { type: String, enum: ['text', 'image', 'video', 'voice'], required: true },
   text: { type: String, default: null },
   imageUrl: { type: String, default: null },
@@ -11,6 +12,7 @@ const messageSchema = new mongoose.Schema({
   voiceDuration: { type: String, default: null },
   reaction: { type: String, default: null },
   replyTo: { type: mongoose.Schema.Types.ObjectId, ref: 'Message', default: null },
+  deliveredTo: [{ type: mongoose.Schema.Types.ObjectId, ref: 'User' }],
   seenBy: [{ type: mongoose.Schema.Types.ObjectId, ref: 'User' }],
   deleted: { type: Boolean, default: false },
   createdAt: { type: Date, default: Date.now },
@@ -23,6 +25,7 @@ messageSchema.methods.toClientJSON = function (currentUserId) {
   return {
     id: this._id.toString(),
     conversationId: this.conversationId.toString(),
+    clientMessageId: this.clientMessageId,
     from: senderId.toString() === currentUserId.toString() ? 'me' : 'them',
     kind: this.kind,
     text: this.text,
@@ -39,6 +42,7 @@ messageSchema.methods.toClientJSON = function (currentUserId) {
     } : null,
     time: formatTime(this.createdAt),
     createdAt: this.createdAt,
+    deliveredTo: (this.deliveredTo || []).map(id => id.toString()),
     seenBy: this.seenBy.map(id => id.toString()),
     senderId: senderId.toString(),
     who: this.senderId?.toClientJSON ? this.senderId.toClientJSON() : null,

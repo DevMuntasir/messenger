@@ -61,6 +61,37 @@ function setupSocketHandlers(io) {
     const user = socket.user;
     console.log(`User ${user._id} connected via socket ${socket.id}`);
 
+    // User rooms deliver messages even while the recipient is outside the chat.
+    socket.join(`user:${user._id}`);
+    socket.on('delivery_sync', async () => {
+      try {
+        const conversations = await Conversation.find({ participants: user._id }).select('_id');
+        const pending = await Message.find({
+          conversationId: { $in: conversations.map(c => c._id) },
+          senderId: { $ne: user._id }, deliveredTo: { $ne: user._id }, deleted: false,
+        }).select('_id conversationId').limit(500);
+        socket.emit('delivery_pending', pending.map(m => ({ id: m._id.toString(), conversationId: m.conversationId.toString() })));
+      } catch (err) { console.error('Delivery sync error:', err); }
+    });
+    socket.on('message_delivered', async ({ conversationId, messageIds } = {}, acknowledge) => {
+      try {
+        if (!mongoose.isValidObjectId(conversationId) || !Array.isArray(messageIds)) return;
+        const conv = await Conversation.findOne({ _id: conversationId, participants: user._id });
+        if (!conv) return;
+        const ids = messageIds.filter(id => mongoose.isValidObjectId(id)).slice(0, 500);
+        const messages = await Message.find({ _id: { $in: ids }, conversationId, senderId: { $ne: user._id } }).select('_id');
+        const deliveredIds = messages.map(m => m._id.toString());
+        await Message.updateMany({ _id: { $in: deliveredIds } }, { $addToSet: { deliveredTo: user._id } });
+        for (const participant of conv.participants) io.to(`user:${participant}`).emit('messages_delivered', {
+          conversationId, messageIds: deliveredIds, deliveredTo: user._id.toString(),
+        });
+        if (typeof acknowledge === 'function') acknowledge({ ok: true });
+      } catch (err) {
+        console.error('Delivery receipt error:', err);
+        if (typeof acknowledge === 'function') acknowledge({ ok: false });
+      }
+    });
+
     // Mark user online
     try {
       await User.findByIdAndUpdate(user._id, { online: true });
@@ -92,12 +123,13 @@ function setupSocketHandlers(io) {
     });
 
     // Send message
-    socket.on('send_message', async ({ conversationId, kind, text, imageUrl, voiceUrl, voiceDuration, replyTo }) => {
+    socket.on('send_message', async ({ conversationId, kind, text, imageUrl, voiceUrl, voiceDuration, replyTo, clientMessageId }) => {
       try {
         const conv = await Conversation.findOne({ _id: conversationId, participants: user._id });
         if (!conv) {
           return socket.emit('error', {
             event: 'send_message',
+            clientMessageId,
             message: 'Conversation not found or access denied',
             code: 'CONV_NOT_FOUND'
           });
@@ -111,6 +143,7 @@ function setupSocketHandlers(io) {
         }
 
         const msg = await Message.create({
+          clientMessageId: typeof clientMessageId === 'string' ? clientMessageId : null,
           conversationId,
           senderId: user._id,
           kind,
@@ -141,12 +174,12 @@ function setupSocketHandlers(io) {
           { path: 'senderId', select: 'name handle initials g avatarUrl online' },
           { path: 'replyTo', select: 'kind text senderId' },
         ]);
-        const msgData = msg.toClientJSON(user._id);
+        const msgData = { ...msg.toClientJSON(user._id), clientMessageId };
 
         // Fetch updated conversation for unread counts
         const updatedConv = await Conversation.findById(conversationId);
 
-        io.to(conversationId).emit('message_received', {
+        io.to([conversationId, ...conv.participants.map(p => `user:${p}`)]).emit('message_received', {
           message: msgData,
           conversation: {
             id: conversationId,
@@ -170,6 +203,7 @@ function setupSocketHandlers(io) {
         console.error('Send message error:', err);
         socket.emit('error', {
           event: 'send_message',
+            clientMessageId,
           message: err.message,
           code: 'SEND_MESSAGE_FAILED'
         });
@@ -198,15 +232,17 @@ function setupSocketHandlers(io) {
     // Mark messages seen
     socket.on('mark_seen', async ({ conversationId, messageIds }) => {
       try {
+        const conv = await Conversation.findOne({ _id: conversationId, participants: user._id });
+        if (!conv || !Array.isArray(messageIds)) return;
         await Message.updateMany(
-          { _id: { $in: messageIds }, seenBy: { $ne: user._id } },
-          { $addToSet: { seenBy: user._id } }
+          { conversationId, _id: { $in: messageIds }, seenBy: { $ne: user._id } },
+          { $addToSet: { seenBy: user._id, deliveredTo: user._id } }
         );
         await Conversation.updateOne(
           { _id: conversationId, 'unreadCounts.userId': user._id },
           { $set: { 'unreadCounts.$.count': 0 } }
         );
-        socket.to(conversationId).emit('messages_seen', {
+        io.to(conv.participants.map(p => `user:${p}`)).emit('messages_seen', {
           conversationId,
           seenBy: user._id.toString(),
           messageIds,

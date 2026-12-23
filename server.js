@@ -16,7 +16,9 @@ const storyRoutes = require('./routes/stories');
 const setupSocketHandlers = require('./sockets/handlers');
 const admin = require('./config/firebase');
 const User = require('./models/User');
+const Call = require('./models/Call');
 
+const { router: callRoutes, startCallExpiry } = require('./routes/calls');
 const app = express();
 const httpServer = http.createServer(app);
 
@@ -100,6 +102,8 @@ app.post('/api/me', verifyAndCreateUser, async (req, res) => {
   }
 });
 
+app.set('io', io);
+app.use('/api/calls', callRoutes);
 app.use('/api/auth', authRoutes);
 app.use('/api/users', userRoutes);
 app.use('/api/conversations', convRoutes);
@@ -116,7 +120,9 @@ setupSocketHandlers(io);
 const PORT = process.env.PORT || 4000;
 
 connectDB()
-  .then(() => {
+  .then(async () => {
+    await Call.init();
+    startCallExpiry(io);
     httpServer.listen(PORT, () => {
       console.log(`Server running on port ${PORT}`);
     });
